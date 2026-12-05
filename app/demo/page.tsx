@@ -21,6 +21,47 @@ interface Prediction {
     confidence: number;
 }
 
+interface ExplanationSections {
+    understanding: string;
+    conditionMeaning: string;
+    regionalNames: {
+        kannada: string;
+        telugu: string;
+        tamil: string;
+        hindi: string;
+    };
+    otherPossibilities: string;
+    importantToKnow: string;
+    whatYouCanDoForNow: string[];
+    whenToConsultDermatologist: string;
+}
+
+interface ChatMessage {
+    role: 'user' | 'assistant';
+    content: string;
+}
+
+function isExplanationSections(value: unknown): value is ExplanationSections {
+    if (typeof value !== 'object' || value === null) return false;
+
+    const explanation = value as ExplanationSections;
+    return (
+        typeof explanation.understanding === 'string' &&
+        typeof explanation.conditionMeaning === 'string' &&
+        typeof explanation.regionalNames === 'object' &&
+        explanation.regionalNames !== null &&
+        typeof explanation.regionalNames.kannada === 'string' &&
+        typeof explanation.regionalNames.telugu === 'string' &&
+        typeof explanation.regionalNames.tamil === 'string' &&
+        typeof explanation.regionalNames.hindi === 'string' &&
+        typeof explanation.otherPossibilities === 'string' &&
+        typeof explanation.importantToKnow === 'string' &&
+        Array.isArray(explanation.whatYouCanDoForNow) &&
+        explanation.whatYouCanDoForNow.every((step) => typeof step === 'string') &&
+        typeof explanation.whenToConsultDermatologist === 'string'
+    );
+}
+
 const API_ENDPOINT = 'https://nivara-api.onrender.com/predict';
 
 
@@ -127,6 +168,13 @@ export default function DemoPage() {
     /* ── API state ── */
     const [apiPredictions, setApiPredictions] = useState<Prediction[] | null>(null);
     const [apiError, setApiError] = useState<string | null>(null);
+    const [isExplanationLoading, setIsExplanationLoading] = useState(false);
+    const [aiExplanation, setAiExplanation] = useState<ExplanationSections | null>(null);
+    const [explanationError, setExplanationError] = useState<string | null>(null);
+    const [conversationMessages, setConversationMessages] = useState<ChatMessage[]>([]);
+    const [conversationInput, setConversationInput] = useState('');
+    const [isConversationLoading, setIsConversationLoading] = useState(false);
+    const [conversationError, setConversationError] = useState<string | null>(null);
     // Ref so the animation interval can read latest value without stale closure
     const apiDoneRef = useRef(false);
     const exhaustedEmailSentRef = useRef(false);
@@ -240,6 +288,13 @@ export default function DemoPage() {
         // Reset API state
         setApiPredictions(null);
         setApiError(null);
+        setAiExplanation(null);
+        setExplanationError(null);
+        setIsExplanationLoading(false);
+        setConversationMessages([]);
+        setConversationInput('');
+        setConversationError(null);
+        setIsConversationLoading(false);
         apiDoneRef.current = false;
 
         setProcessingStep(0);
@@ -315,6 +370,78 @@ export default function DemoPage() {
                 apiDoneRef.current = true;
                 setDemoState(prev => prev === 'finalizing' ? 'error' : prev);
             });
+    };
+
+    const explainResults = async () => {
+        if (!apiPredictions?.length || isExplanationLoading) return;
+
+        setIsExplanationLoading(true);
+        setExplanationError(null);
+
+        try {
+            const idToken = await user?.getIdToken();
+            if (!idToken) throw new Error('Please sign in to use NIVARA AI.');
+            const response = await fetch('/api/groq', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+                body: JSON.stringify({
+                    predictions: apiPredictions.slice(0, 3).map(({ condition, confidence }) => ({ condition, confidence })),
+                }),
+            });
+            const data = await response.json() as { success?: boolean; explanation?: unknown; error?: string };
+
+            if (!response.ok || !data.success || !isExplanationSections(data.explanation)) {
+                throw new Error(data.error || 'Unable to generate an explanation.');
+            }
+
+            setAiExplanation(data.explanation);
+            setConversationMessages([{ role: 'assistant', content: 'To understand your concern better, how long has it been present?' }]);
+        } catch (error) {
+            setExplanationError(error instanceof Error ? error.message : 'Unable to generate an explanation.');
+        } finally {
+            setIsExplanationLoading(false);
+        }
+    };
+
+    const sendConversationMessage = async (message = conversationInput) => {
+        const trimmedMessage = message.trim();
+        if (!trimmedMessage || !apiPredictions?.length || !aiExplanation || isConversationLoading) return;
+
+        const userMessage: ChatMessage = { role: 'user', content: trimmedMessage };
+        setConversationMessages((messages) => [...messages, userMessage]);
+        setConversationInput('');
+        setConversationError(null);
+        setIsConversationLoading(true);
+
+        try {
+            const idToken = await user?.getIdToken();
+            if (!idToken) throw new Error('Please sign in to continue with NIVARA AI.');
+            const response = await fetch('/api/groq', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+                body: JSON.stringify({
+                    mode: 'conversation',
+                    predictions: apiPredictions.slice(0, 3).map(({ condition, confidence }) => ({ condition, confidence })),
+                    explanation: aiExplanation,
+                    history: conversationMessages.slice(-10),
+                    message: trimmedMessage,
+                }),
+            });
+            const data = await response.json() as { success?: boolean; reply?: string; nextQuestion?: string | null; urgent?: boolean; error?: string };
+            if (!response.ok || !data.success || !data.reply) {
+                throw new Error(data.error || 'Unable to continue the conversation.');
+            }
+
+            const assistantMessages: ChatMessage[] = [{ role: 'assistant', content: data.reply }];
+            if (data.nextQuestion && !data.reply.includes(data.nextQuestion)) {
+                assistantMessages.push({ role: 'assistant', content: data.nextQuestion });
+            }
+            setConversationMessages((messages) => [...messages, ...assistantMessages]);
+        } catch (error) {
+            setConversationError(error instanceof Error ? error.message : 'Unable to continue the conversation.');
+        } finally {
+            setIsConversationLoading(false);
+        }
     };
 
     /* ── Drag and drop ── */
@@ -735,9 +862,114 @@ export default function DemoPage() {
                                 </div>
                             )}
 
+                            <div style={{ display: 'grid', gap: 'var(--space-4)' }}>
+                                <button
+                                    className="btn btn-accent btn-large"
+                                    onClick={explainResults}
+                                    disabled={isExplanationLoading || !apiPredictions?.length}
+                                    aria-busy={isExplanationLoading}
+                                    style={{ justifySelf: 'start', display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' }}
+                                >
+                                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <path d="m12 3-1.4 4.6L6 9l4.6 1.4L12 15l1.4-4.6L18 9l-4.6-1.4L12 3Z" />
+                                        <path d="m19 15-.7 2.3L16 18l2.3.7L19 21l.7-2.3L22 18l-2.3-.7L19 15Z" />
+                                    </svg>
+                                    {isExplanationLoading ? 'Preparing your explanation…' : 'Explain My Results with AI'}
+                                </button>
+                                {explanationError && (
+                                    <p style={{ color: 'var(--color-error)', margin: 0 }}>
+                                        {explanationError}
+                                    </p>
+                                )}
+                                {isExplanationSections(aiExplanation) && (
+                                    <>
+                                    <div className="card" style={{ display: 'grid', gap: 'var(--space-5)', borderColor: 'var(--color-accent-border)' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
+                                            <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 32, height: 32, borderRadius: '50%', background: 'var(--color-accent-light)', color: 'var(--color-accent)' }}>
+                                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m12 3-1.4 4.6L6 9l4.6 1.4L12 15l1.4-4.6L18 9l-4.6-1.4L12 3Z" /></svg>
+                                            </span>
+                                            <div>
+                                                <span className="section-label">NIVARA AI</span>
+                                                <h3 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-xl)', margin: 'var(--space-1) 0 0' }}>Your results, explained</h3>
+                                            </div>
+                                        </div>
+
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>Understanding your results</h4>
+                                            <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0 }}>{aiExplanation.understanding}</p>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>What this condition means</h4>
+                                            <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0 }}>{aiExplanation.conditionMeaning}</p>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-3)' }}>Names in regional languages</h4>
+                                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--space-3)' }}>
+                                                {Object.entries(aiExplanation.regionalNames).map(([language, name]) => (
+                                                    <div key={language} style={{ padding: 'var(--space-3)', border: '1px solid var(--color-border-warm)', borderRadius: 'var(--radius-md)', background: 'var(--color-surface-warm)' }}>
+                                                        <span style={{ display: 'block', color: 'var(--color-accent)', fontSize: 'var(--font-size-xs)', fontWeight: 600, letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 'var(--space-1)' }}>{language}</span>
+                                                        <span style={{ color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>{name}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>Other possibilities</h4>
+                                            <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0 }}>{aiExplanation.otherPossibilities}</p>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>Important to know</h4>
+                                            <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0 }}>{aiExplanation.importantToKnow}</p>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>What you can do for now</h4>
+                                            <ul style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0, paddingLeft: 'var(--space-5)' }}>
+                                                {aiExplanation.whatYouCanDoForNow.map((step) => <li key={step} style={{ marginBottom: 'var(--space-2)' }}>{step}</li>)}
+                                            </ul>
+                                        </section>
+                                        <section>
+                                            <h4 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-lg)', margin: '0 0 var(--space-2)' }}>When to consult a dermatologist</h4>
+                                            <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.7, margin: 0 }}>{aiExplanation.whenToConsultDermatologist}</p>
+                                        </section>
+                                    </div>
+                                    <div className="card" style={{ display: 'grid', gap: 'var(--space-4)', borderColor: 'var(--color-accent-border)' }}>
+                                        <div>
+                                            <span className="section-label">NIVARA AI FOLLOW-UP</span>
+                                            <h3 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-xl)', margin: 'var(--space-1) 0 0' }}>Tell us a little more</h3>
+                                        </div>
+                                        <div style={{ display: 'grid', gap: 'var(--space-3)', maxHeight: 360, overflowY: 'auto', paddingRight: 'var(--space-1)' }} aria-live="polite">
+                                            {conversationMessages.map((message, index) => (
+                                                <div key={`${message.role}-${index}-${message.content.slice(0, 24)}`} style={{ justifySelf: message.role === 'user' ? 'end' : 'start', maxWidth: '88%', padding: 'var(--space-3) var(--space-4)', borderRadius: 'var(--radius-md)', background: message.role === 'user' ? 'var(--color-primary)' : 'var(--color-surface-warm)', color: message.role === 'user' ? 'var(--color-text-inverse)' : 'var(--color-text-secondary)', lineHeight: 1.6 }}>
+                                                    {message.content}
+                                                </div>
+                                            ))}
+                                            {isConversationLoading && (
+                                                <div style={{ justifySelf: 'start', padding: 'var(--space-3) var(--space-4)', borderRadius: 'var(--radius-md)', background: 'var(--color-surface-warm)', color: 'var(--color-text-secondary)' }}>
+                                                    NIVARA AI is typing…
+                                                </div>
+                                            )}
+                                        </div>
+                                        {conversationError && <p style={{ color: 'var(--color-error)', margin: 0 }}>{conversationError}</p>}
+                                        <form onSubmit={(event) => { event.preventDefault(); void sendConversationMessage(); }} style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'center', flexWrap: 'wrap' }}>
+                                            <input
+                                                value={conversationInput}
+                                                onChange={(event) => setConversationInput(event.target.value)}
+                                                maxLength={700}
+                                                placeholder="Share what you have noticed…"
+                                                disabled={isConversationLoading}
+                                                style={{ flex: '1 1 220px', minWidth: 0, padding: '0.8rem 1rem', border: '1px solid var(--color-border-warm)', borderRadius: 'var(--radius-md)', background: 'var(--color-surface)', color: 'var(--color-text-primary)', font: 'inherit' }}
+                                            />
+                                            <button type="submit" className="btn btn-primary" disabled={isConversationLoading || !conversationInput.trim()}>Send</button>
+                                            <button type="button" className="btn btn-outline" disabled={isConversationLoading} onClick={() => void sendConversationMessage('I would prefer to skip this question.')}>Skip</button>
+                                        </form>
+                                    </div>
+                                    </>
+                                )}
+                            </div>
+
                             {/* Summary */}
                             <p className={styles.resultSummary}>
-                                Your scan most strongly indicates <strong>{topName}</strong> at {topConf}% confidence. The full differential is shown below. We recommend reviewing this with a dermatologist before drawing any conclusions.
+                                Your screening results ranked <strong>{topName}</strong> first with a {topConf}% screening score. The full differential is shown above. A dermatologist can help interpret these screening results alongside your symptoms and history.
                             </p>
 
                             {/* CTAs */}
