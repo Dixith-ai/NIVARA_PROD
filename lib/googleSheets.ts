@@ -56,7 +56,7 @@ export async function appendFeedbackRow(data: Record<string, unknown>) {
 
     await sheets.spreadsheets.values.append({
         spreadsheetId: process.env.GOOGLE_SHEETS_ID,
-        range: 'Sheet1!A1',
+        range: "'B-phase'!A1",
         valueInputOption: 'RAW',
         requestBody: { values: [row] },
     });
