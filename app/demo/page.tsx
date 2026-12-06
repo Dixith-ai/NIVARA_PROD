@@ -123,7 +123,8 @@ const guidelines = [
    HELPERS
    ══════════════════════════════════════════════ */
 
-type DemoState = 'idle' | 'processing' | 'finalizing' | 'result' | 'error' | 'used' | 'gate';
+type DemoState = 'idle' | 'processing' | 'finalizing' | 'result' | 'error' | 'rejected' | 'used' | 'gate';
+type AnalysisOutcome = 'result' | 'error' | 'rejected';
 
 function getSevClass(sev: string) {
     if (sev === 'Low') return styles.sevLow;
@@ -177,6 +178,7 @@ export default function DemoPage() {
     const [conversationError, setConversationError] = useState<string | null>(null);
     // Ref so the animation interval can read latest value without stale closure
     const apiDoneRef = useRef(false);
+    const apiOutcomeRef = useRef<AnalysisOutcome | null>(null);
     const exhaustedEmailSentRef = useRef(false);
 
     /* ── Determine real gate/idle/used state on auth load ── */
@@ -244,8 +246,8 @@ export default function DemoPage() {
                     // If the API has already returned, go straight to result/error.
                     // Otherwise hold at 'finalizing' — the API fetch will advance state.
                     setTimeout(() => {
-                        if (apiDoneRef.current) {
-                            setDemoState(apiError ? 'error' : 'result');
+                        if (apiDoneRef.current && apiOutcomeRef.current) {
+                            setDemoState(apiOutcomeRef.current);
                         } else {
                             setDemoState('finalizing');
                         }
@@ -273,7 +275,10 @@ export default function DemoPage() {
 
     const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
-        if (file) handleImageFile(file);
+        if (file) {
+            handleImageFile(file);
+            setDemoState('idle');
+        }
     };
 
     const clearImage = () => {
@@ -296,6 +301,7 @@ export default function DemoPage() {
         setConversationError(null);
         setIsConversationLoading(false);
         apiDoneRef.current = false;
+        apiOutcomeRef.current = null;
 
         setProcessingStep(0);
         setProgress(0);
@@ -309,10 +315,23 @@ export default function DemoPage() {
 
         fetch(API_ENDPOINT, { method: 'POST', body: formData })
             .then(async res => {
-                if (!res.ok) throw new Error(`Server error: ${res.status}`);
+                if (!res.ok) {
+                    const data = await res.json().catch(() => null) as { error?: string; message?: string } | null;
+
+                    if (res.status === 422 && data?.error === 'non_skin_image') {
+                        setApiError(data.message ?? 'This image does not appear to show skin. Please upload a clear image of the affected skin area.');
+                        apiOutcomeRef.current = 'rejected';
+                        apiDoneRef.current = true;
+                        setDemoState(prev => prev === 'finalizing' ? 'rejected' : prev);
+                        return;
+                    }
+
+                    throw new Error(data?.message || `Server error: ${res.status}`);
+                }
                 const data = await res.json();
                 const preds: Prediction[] = data.predictions ?? [];
                 setApiPredictions(preds);
+                apiOutcomeRef.current = 'result';
                 apiDoneRef.current = true;
                 // Persist to localStorage for the results page
                 if (preds.length > 0) {
@@ -367,6 +386,7 @@ export default function DemoPage() {
             })
             .catch((err: Error) => {
                 setApiError(err.message || 'Unexpected error');
+                apiOutcomeRef.current = 'error';
                 apiDoneRef.current = true;
                 setDemoState(prev => prev === 'finalizing' ? 'error' : prev);
             });
@@ -776,6 +796,39 @@ export default function DemoPage() {
                                 </div>
                             </div>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {demoState === 'rejected' && (
+                <div className="container">
+                    <div className={styles.resultWrap} style={{ textAlign: 'center', gap: 'var(--space-6)' }}>
+                        <div className={styles.checkmarkCircle} style={{ background: 'rgba(202, 138, 4, 0.08)', border: '1.5px solid rgba(202, 138, 4, 0.2)', color: '#92640F', boxShadow: 'none' }}>
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.3 3.7 2.5 17.2A2 2 0 0 0 4.2 20h15.6a2 2 0 0 0 1.7-2.8L13.7 3.7a2 2 0 0 0-3.4 0Z" />
+                            </svg>
+                        </div>
+                        <h2 style={{ fontFamily: 'var(--font-family-display)', fontSize: 'var(--font-size-2xl)', color: 'var(--color-text-primary)', margin: 0 }}>Choose a skin image</h2>
+                        {selectedImage && (
+                            <div className={styles.imagePreview} style={{ maxWidth: 480, margin: '0 auto' }}>
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img src={selectedImage} alt="Rejected upload preview" className={styles.previewImg} />
+                                <span className={styles.previewFileName}>{selectedFileName}</span>
+                            </div>
+                        )}
+                        <p style={{ color: 'var(--color-text-secondary)', fontSize: 'var(--font-size-sm)', maxWidth: 520, margin: '0 auto' }}>
+                            {apiError}
+                        </p>
+                        <input
+                            ref={uploadInputRef}
+                            type="file"
+                            accept="image/*"
+                            className={styles.fileInput}
+                            onChange={onFileChange}
+                        />
+                        <button className="btn btn-primary btn-large" onClick={() => uploadInputRef.current?.click()}>
+                            Choose Another Image
+                        </button>
                     </div>
                 </div>
             )}
